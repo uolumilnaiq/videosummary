@@ -20,6 +20,9 @@ from videosummary.transcriber import MlxWhisperTranscriber
 
 def _build_ydl_opts(url: str, args: argparse.Namespace, *, include_format: bool = False) -> dict:
     opts: dict = {"quiet": True, "no_warnings": True, "socket_timeout": 60}
+    if getattr(args, '_single_video', False):
+        opts.update(noplaylist=True, playlist_items='1',
+                    allowed_extractors=['youtube$', 'bilibili$'], match_filter=_reject_live)
     if include_format:
         opts["format"] = "bestaudio/best"
     if "bilibili.com" in url or "b23.tv" in url:
@@ -36,6 +39,12 @@ def _build_ydl_opts(url: str, args: argparse.Namespace, *, include_format: bool 
     if getattr(args, "cookies", None):
         opts["cookiefile"] = args.cookies
     return opts
+
+
+def _reject_live(info: dict, *, incomplete: bool = False) -> str | None:
+    if info.get('is_live') or info.get('live_status') in {'is_live', 'is_upcoming', 'post_live'}:
+        return '第一版不支持正在直播、待开播或尚未归档的视频。'
+    return None
 
 
 def _make_download_hook() -> tuple[callable, callable]:
@@ -158,14 +167,16 @@ def _print_timing(phases: list[tuple[str, float]]) -> None:
 def _write_outputs(args: argparse.Namespace, base_name: str,
                    title: str, url: str, duration: str, transcribe_method: str,
                    transcript: str, cleaned: str | None, summary: str | None,
-                   write_transcript: bool = True) -> None:
+                   write_transcript: bool = True) -> dict:
     """写两个输出文件。write_transcript=False 时跳过转录文件（--redo-ai 重试场景）。"""
+    result = dict(transcript_path=None, ai_path=None,
+                  cleaned=bool(cleaned and cleaned.strip()), summary=bool(summary and summary.strip()))
     if args.stdout:
         if write_transcript:
             print(build_transcript_markdown(title, url, duration, transcribe_method, transcript))
         if cleaned or summary:
             print(build_ai_markdown(title, url, duration, transcribe_method, cleaned, summary))
-        return
+        return result
 
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -177,6 +188,7 @@ def _write_outputs(args: argparse.Namespace, base_name: str,
             encoding="utf-8",
         )
         print(f"✓ 转录文件：{t_file}")
+        result['transcript_path'] = t_file
 
     if cleaned or summary:
         ai_file = out_dir / (base_name + ".md")
@@ -185,6 +197,8 @@ def _write_outputs(args: argparse.Namespace, base_name: str,
             encoding="utf-8",
         )
         print(f"✓ AI 整理：{ai_file}")
+        result['ai_path'] = ai_file
+    return result
 
 
 async def _process_local(audio_path: Path, args: argparse.Namespace) -> None:
@@ -287,7 +301,9 @@ async def _process_local(audio_path: Path, args: argparse.Namespace) -> None:
         _print_timing(phases)
 
 
-async def process_video(url: str, args: argparse.Namespace) -> None:
+async def process_video(url: str, args: argparse.Namespace, progress=None, before_transcribe=None) -> dict | None:
+    notify = progress or (lambda stage: None)
+    warnings: list[str] = []
     # ── 本地文件模式 ──────────────────────────────────────────────────────────
     local_path = Path(url).expanduser() if not url.startswith(("http://", "https://")) else None
     if local_path and local_path.exists():
@@ -302,6 +318,7 @@ async def process_video(url: str, args: argparse.Namespace) -> None:
 
     # ── transcript 缓存：按 model+lang+vad 签名，命中则直接用 ──────────────
     if cache.has_transcript(args.model, args.lang, vad_enabled) and not args.no_cache:
+        notify('使用转录缓存')
         transcript = cache.read_transcript(args.model, args.lang, vad_enabled)
         transcribe_method = cache.read("transcribe_method.txt") or "cached"
         title = cache.read("title.txt") or "untitled"
@@ -324,11 +341,26 @@ async def process_video(url: str, args: argparse.Namespace) -> None:
             print(f"[缓存] 字幕命中（lang={args.lang}）")
         else:
             # 需要 extract_info 才能拿字幕列表和元信息
+            notify('检查视频信息与字幕')
             try:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url, download=False)
             except Exception as e:
                 raise FetchError(f"视频信息获取失败：{e}") from e
+            if getattr(args, '_single_video', False):
+                if not info:
+                    raise FetchError('视频不可用或被平台过滤。')
+                if reason := _reject_live(info):
+                    raise FetchError(reason)
+                if info.get('entries') is not None:
+                    first = next(iter(info['entries']), None)
+                    if not first or getattr(args, '_first_redirects', 0) >= 2:
+                        raise FetchError('无法确定第一P视频，请提供单个视频链接。')
+                    candidate = first.get('webpage_url') or first.get('original_url') or first.get('url') or ''
+                    candidate = args._validate_video(candidate)
+                    next_args = copy.copy(args)
+                    next_args._first_redirects = getattr(args, '_first_redirects', 0) + 1
+                    return await process_video(candidate, next_args, progress, before_transcribe)
             title = info.get("title", "untitled")
             duration_sec = info.get("duration", 0)
             cache.write_atomic("title.txt", title)
@@ -339,6 +371,7 @@ async def process_video(url: str, args: argparse.Namespace) -> None:
                     continue
                 for sub in sub_list:
                     if sub.get("ext") in ("srt", "vtt"):
+                        notify('获取平台字幕')
                         sub_opts = {**ydl_opts, "writesubtitles": True, "subtitleslangs": [lang_code],
                                     "skip_download": True, "outtmpl": str(cache.path / "sub.%(ext)s")}
                         with yt_dlp.YoutubeDL(sub_opts) as ydl:
@@ -358,6 +391,7 @@ async def process_video(url: str, args: argparse.Namespace) -> None:
         # ── 音频缓存：只看 URL，下载一次永久复用 ─────────────────────────
         if not subtitle_text:
             if not cache.has_audio():
+                notify('下载视频音频')
                 if not title:
                     try:
                         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -387,6 +421,9 @@ async def process_video(url: str, args: argparse.Namespace) -> None:
             else:
                 print("[缓存] 音频命中，跳过下载")
 
+            notify('本地Whisper转录')
+            if before_transcribe is not None:
+                before_transcribe(args.model)
             transcript = transcriber.transcribe(str(cache.audio_path()))
             t_vad = transcriber.t_vad
             t_transcribe = transcriber.t_transcribe
@@ -417,12 +454,14 @@ async def process_video(url: str, args: argparse.Namespace) -> None:
             print("[缓存] 整理稿命中")
         else:
             try:
+                notify('AI整理文字稿')
                 print("[整理] 正在用 AI 整理文字稿…")
                 t0 = time.time()
                 cleaned = await summarizer.clean(transcript)
                 t_clean = time.time() - t0
                 cache.write_cleaned(cleaned, args.model, args.lang, vad_enabled)
             except SummarizeError as e:
+                warnings.append(f'AI整理失败：{e}')
                 print(f"[警告] 整理失败：{e}，跳过整理步骤。", file=sys.stderr)
 
         # ── 总结步骤 ──────────────────────────────────────────────────────────
@@ -433,16 +472,19 @@ async def process_video(url: str, args: argparse.Namespace) -> None:
                 print("[缓存] 总结命中")
             else:
                 try:
+                    notify('AI生成总结')
                     print("[总结] 正在生成 AI 总结…")
                     t0 = time.time()
                     summary = await summarizer.summarize(source)
                     t_summary = time.time() - t0
                     cache.write_summary(summary, args.model, args.lang, vad_enabled)
                 except SummarizeError as e:
+                    warnings.append(f'AI总结失败：{e}')
                     print(f"[警告] 总结失败：{e}，仅输出文字稿。", file=sys.stderr)
 
     base_name = getattr(args, "_multi_part_prefix", None) or sanitize_filename(title)
-    _write_outputs(
+    notify('保存文字稿与AI结果')
+    result = _write_outputs(
         args, base_name=base_name,
         title=title, url=url,
         duration=_seconds_to_hms(duration_sec),
@@ -464,6 +506,17 @@ async def process_video(url: str, args: argparse.Namespace) -> None:
         phases.append(("AI 总结", t_summary))
     if phases:
         _print_timing(phases)
+    result['warnings'] = warnings
+    return result
+
+
+async def process_first_video(url: str, args: argparse.Namespace, *, validate_url,
+                              progress=None, before_transcribe=None) -> dict:
+    """Noninteractive plugin entry; the ordinary CLI retains its multipart workflow."""
+    options = copy.copy(args)
+    options._single_video = True
+    options._validate_video = validate_url
+    return await process_video(validate_url(url), options, progress, before_transcribe)
 
 
 def _build_parser() -> argparse.ArgumentParser:
