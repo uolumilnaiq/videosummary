@@ -21,7 +21,7 @@ uv run videosummary-update --model medium
 uv run videosummary-setup
 ```
 
-`videosummary-update` 下载默认 Whisper 模型。默认总结服务是 DeepSeek，`videosummary-setup` 将 Key 保存在 `~/.ghdigest/`，也可使用 `DEEPSEEK_API_KEY`。自定义服务见下方配置。只用会议转写时，运行 `uv sync` 并配置 `patents` 环境即可。
+`videosummary-update` 下载默认 Whisper 模型。默认总结服务是 DeepSeek，`videosummary-setup` 将 Key 保存在 `~/.ghdigest/`，也可使用 `DEEPSEEK_API_KEY`。自定义服务见下方配置。只用会议转写时，运行 `uv sync` 后按下方会议模式的步骤准备环境和模型。
 
 ## 使用示例
 
@@ -42,15 +42,18 @@ uv run videosummary 'https://www.bilibili.com/video/BV_VIDEO_ID' --no-summary
 
 ## 会议模式
 
-会议模式读取本地中文录音或视频。请准备 `patents` 仓库的 `.venv-vad` 环境及语音模型。程序默认查找相邻的 `patents` 目录，也可通过 `VIDEOSUMMARY_PATENTS_ROOT` 指定位置。
+会议模式读取本地中文录音或视频。请准备 `patents` 仓库的 `.venv-vad` 环境。程序默认查找相邻的 `patents` 目录，也可通过 `VIDEOSUMMARY_PATENTS_ROOT` 指定位置。首次使用运行安装脚本，将语音权重下载到本仓库的 `models/`。
 
 ```bash
+bash scripts/install-meeting-models.sh
 uv run videosummary ./meeting.m4a --meeting --no-clean
 uv run videosummary ./meeting.m4a --meeting
 uv run videosummary ./meeting.m4a --meeting --redo-ai
 ```
 
-第一条只做本地转写。第二条同时生成纪要。第三条复用已有转写缓存重新生成纪要。转写期间会显示百分比、已处理录音时长和预计剩余时间。
+模型安装后约占 500 MiB。安装脚本会跳过已存在的权重文件。安装与运行会议模式都可以用 `VIDEOSUMMARY_MEETING_MODELS_DIR` 指定同一个自定义目录。
+
+加 `--no-clean` 只做本地转写，加 `--redo-ai` 会复用已有转写缓存并重新生成纪要。转写期间会显示百分比、已处理录音时长和预计剩余时间。
 
 - `_meeting_transcript.md` 保存发言编号、时间戳、说话人和重叠标记。
 - `_meeting_segments.json` 保留 Zipformer 首遍识别与最终转写。
@@ -60,11 +63,16 @@ uv run videosummary ./meeting.m4a --meeting --redo-ai
 
 ## 配置总结服务
 
-```bash
+```zsh
 export VIDEOSUMMARY_LLM_URL='https://api.example.com/v1'
 export VIDEOSUMMARY_LLM_MODEL='your-chat-model'
-export VIDEOSUMMARY_LLM_API_KEY='your-api-key'
+read -rs 'videosummary_key?API Key: '
+printf '\n'
+VIDEOSUMMARY_LLM_API_KEY="$videosummary_key" uv run videosummary ./meeting.m4a --meeting
+unset videosummary_key
 ```
+
+这段 zsh 命令会隐藏输入，并只把 Key 传给这次运行。配置示例文件只保留占位符。
 
 URL 可填 API 基址或完整的 `/chat/completions` 端点。默认预算为输入与输出合计 **1,000,000 tokens**，其中最多 **32,768 tokens** 用于输出。用 `VIDEOSUMMARY_LLM_CONTEXT_TOKENS` 和 `VIDEOSUMMARY_LLM_OUTPUT_TOKENS` 可按模型限制覆盖。长文会分批提取后汇总。 [Chat Completions 配置](USAGE.md#自定义-chat-completions)
 

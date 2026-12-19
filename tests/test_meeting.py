@@ -148,13 +148,19 @@ def test_meeting_progress_estimates_from_processed_samples(tmp_path, monkeypatch
     child.wait.return_value = 0
     context = MagicMock()
     context.__enter__.return_value = child
-    monkeypatch.setattr(meeting.subprocess, "Popen", lambda *args, **kwargs: context)
+    models = tmp_path / "models"
+
+    def open_worker(command, **kwargs):
+        assert command[-1] == str(models)
+        return context
+
+    monkeypatch.setattr(meeting.subprocess, "Popen", open_worker)
     monkeypatch.setattr(meeting, "_get_duration", lambda _: total)
     clock = iter((0, 1, 11))
     monkeypatch.setattr(meeting, "perf_counter", lambda: next(clock))
     monkeypatch.setenv("VIDEOSUMMARY_PATENTS_PYTHON", sys.executable)
     messages = []
-    assert meeting._transcribe(tmp_path / "audio.wav", tmp_path, messages.append) == [wire[0], wire[2]]
+    assert meeting._transcribe(tmp_path / "audio.wav", tmp_path, models, messages.append) == [wire[0], wire[2]]
     assert expected in messages[-1]
 
 

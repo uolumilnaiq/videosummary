@@ -123,13 +123,16 @@ videosummary <URL> --cookies-from-browser chrome
 
 ## 会议模式
 
-适用于已有的本地中文会议录音或视频。需要 `patents` 的 `.venv-vad` 环境和本地模型。默认查找与本项目相邻的 `patents`。其他位置可设置 `VIDEOSUMMARY_PATENTS_ROOT`，解释器也可设置 `VIDEOSUMMARY_PATENTS_PYTHON`。
+适用于已有的本地中文会议录音或视频。识别代码与 Python 环境来自 `patents`。默认查找与本项目相邻的 `patents` 和其中的 `.venv-vad`。其他位置可设置 `VIDEOSUMMARY_PATENTS_ROOT`，解释器也可设置 `VIDEOSUMMARY_PATENTS_PYTHON`。
 
 ```bash
+bash scripts/install-meeting-models.sh
 uv run videosummary ./meeting.m4a --meeting --no-clean
 uv run videosummary ./meeting.m4a --meeting --output ./output
 uv run videosummary ./meeting.m4a --meeting --redo-ai
 ```
+
+安装脚本从 sherpa-onnx 的发布页下载语音权重，默认放到 `videosummary/models/`。从其他工作目录启动脚本时，仍安装到脚本所在仓库的 `models/`。脚本和会议模式都支持用 `VIDEOSUMMARY_MEETING_MODELS_DIR` 指定其他目录。使用安装脚本的 `--models-dir` 时，运行会议模式也应指向同一个目录。
 
 会议模式使用 Silero VAD、Zipformer 首遍、CAM++、pyannote、SenseVoice 和 CT-Transformer。录后按样本数回填原录音时间，整场共用说话人编号。当前重叠标记使用 `patents` 的粗段检测。无转写文字的重叠段也会保留。说话人编号基于发言声音，实际参会名单可按录音核对。
 

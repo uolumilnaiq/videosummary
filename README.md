@@ -21,7 +21,7 @@ uv run videosummary-update --model medium
 uv run videosummary-setup
 ```
 
-`videosummary-update` downloads the default Whisper model. DeepSeek is the default summarization service. Use `videosummary-setup` to store its key in `~/.ghdigest/` or set `DEEPSEEK_API_KEY`. For meeting transcription alone, run `uv sync` and set up the local `patents` environment described below.
+`videosummary-update` downloads the default Whisper model. DeepSeek is the default summarization service. Use `videosummary-setup` to store its key in `~/.ghdigest/` or set `DEEPSEEK_API_KEY`. For meeting transcription alone, run `uv sync` and follow the meeting setup below.
 
 ## Use
 
@@ -42,15 +42,18 @@ For browser cookies, multi-part videos, model choices, cache controls, and the `
 
 ## Meeting mode
 
-Meeting mode accepts local Chinese audio or video files. It requires the `patents` repository with its `.venv-vad` environment and speech models. Place that checkout next to `videosummary` or set `VIDEOSUMMARY_PATENTS_ROOT` to its location.
+Meeting mode accepts local Chinese audio or video files. It requires a `patents` checkout with its `.venv-vad` environment. Place that checkout next to `videosummary` or set `VIDEOSUMMARY_PATENTS_ROOT` to its location. Run the installer once to download the speech weights into this checkout's `models/` directory.
 
 ```bash
+bash scripts/install-meeting-models.sh
 uv run videosummary ./meeting.m4a --meeting --no-clean
 uv run videosummary ./meeting.m4a --meeting
 uv run videosummary ./meeting.m4a --meeting --redo-ai
 ```
 
-The first command transcribes locally. The second also generates minutes. The third regenerates minutes using a cached transcript when available. Transcription reports the percentage complete, the processed recording time, and an estimate of the time remaining.
+The installed models use about 500 MiB. The installer skips model files already present. To use a different directory, set `VIDEOSUMMARY_MEETING_MODELS_DIR` for both installation and transcription.
+
+Use `--no-clean` for local transcription and `--redo-ai` to regenerate minutes from a cached transcript when available. Transcription reports the percentage complete, the processed recording time, and an estimate of the time remaining.
 
 - `_meeting_transcript.md` records utterance IDs, timestamps, speaker labels, and overlap markers.
 - `_meeting_segments.json` preserves the first-pass Zipformer output and the final transcript.
@@ -60,11 +63,16 @@ The speech pipeline uses Zipformer, CAM++, pyannote, and SenseVoice. The minutes
 
 ## Configure summarization
 
-```bash
+```zsh
 export VIDEOSUMMARY_LLM_URL='https://api.example.com/v1'
 export VIDEOSUMMARY_LLM_MODEL='your-chat-model'
-export VIDEOSUMMARY_LLM_API_KEY='your-api-key'
+read -rs 'videosummary_key?API Key: '
+printf '\n'
+VIDEOSUMMARY_LLM_API_KEY="$videosummary_key" uv run videosummary ./meeting.m4a --meeting
+unset videosummary_key
 ```
+
+This zsh example hides the key as you type and passes it to one run. Keep placeholders in shared configuration examples.
 
 Set the API base URL or the complete `/chat/completions` endpoint. The defaults allow **1,000,000 tokens total** for input and output, with up to **32,768 output tokens**. Set `VIDEOSUMMARY_LLM_CONTEXT_TOKENS` and `VIDEOSUMMARY_LLM_OUTPUT_TOKENS` to match the model's limits. Long transcripts are processed in batches and then consolidated. See [Chat Completions settings](USAGE.md#自定义-chat-completions).
 

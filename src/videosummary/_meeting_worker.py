@@ -10,37 +10,42 @@ import sys
 import tempfile
 import time
 
+from meeting_models import CAMPPLUS, PUNCTUATION, PYANNOTE, SENSEVOICE, ZIPFORMER, missing_model_files
+
 RATE = 16000
 FRAME = 512
 MAX_TURN = 40 * RATE
 
 
-def run(probe: Path, audio: Path) -> None:
+def run(probe: Path, audio: Path, models: Path) -> None:
+    missing = missing_model_files(models)
+    if missing:
+        raise FileNotFoundError(f"缺少会议模型 {missing[0]}，请先运行 bash scripts/install-meeting-models.sh")
     sys.path.insert(0, str(probe))
+    import campplus_diarization
     import numpy as np
     import sherpa_onnx
     import torch
-    from campplus_diarization import CampPlusDiarizer, MODEL, OVERLAP_MODEL
     from compare_vad import Gate, Silero
     from continuous_input import ContinuousInput
     from sensevoice_refiner import PunctuationRestorer, SenseVoiceRefiner
 
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
-    models = probe / "models" / "sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30"
-    for path in (MODEL, OVERLAP_MODEL, models / "encoder.int8.onnx",
-                 models / "decoder.onnx", models / "joiner.int8.onnx", models / "tokens.txt"):
-        if not path.is_file():
-            raise FileNotFoundError(f"缺少 patents 模型文件：{path}")
+    # The patents diarizer reads its model paths from module globals in this worker process.
+    campplus_diarization.MODEL = models / CAMPPLUS
+    campplus_diarization.OVERLAP_MODEL = models / PYANNOTE
+    zipformer = models / ZIPFORMER
     recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
-        tokens=str(models / "tokens.txt"), encoder=str(models / "encoder.int8.onnx"),
-        decoder=str(models / "decoder.onnx"), joiner=str(models / "joiner.int8.onnx"),
+        tokens=str(zipformer / "tokens.txt"), encoder=str(zipformer / "encoder.int8.onnx"),
+        decoder=str(zipformer / "decoder.onnx"), joiner=str(zipformer / "joiner.int8.onnx"),
         sample_rate=RATE, num_threads=2, provider="cpu", feature_dim=80,
         enable_endpoint_detection=False, decoding_method="greedy_search", model_type="zipformer2",
     )
     vad = Silero()
-    refiner = SenseVoiceRefiner(language="zh")
-    punctuator = PunctuationRestorer()
+    refiner = SenseVoiceRefiner(model=models / SENSEVOICE / "model.int8.onnx",
+                                tokens=models / SENSEVOICE / "tokens.txt", language="zh")
+    punctuator = PunctuationRestorer(model=models / PUNCTUATION)
 
     class OfflineInput(ContinuousInput):
         def save_speaker_audio(self, name, pcm):
@@ -62,7 +67,8 @@ def run(probe: Path, audio: Path) -> None:
 
     command = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(audio), "-map", "0:a:0",
                "-ac", "1", "-ar", str(RATE), "-f", "s16le", "pipe:1"]
-    with tempfile.TemporaryDirectory(prefix="videosummary-patents-") as scratch, CampPlusDiarizer() as diarizer:
+    with (tempfile.TemporaryDirectory(prefix="videosummary-patents-") as scratch,
+          campplus_diarization.CampPlusDiarizer() as diarizer):
         if not diarizer.profile()["overlap_enabled"]:
             raise RuntimeError("patents 重叠检测未启用")
         engine = OfflineInput(recognizer, vad, None, emit, Path(scratch),
@@ -147,8 +153,9 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("probe", type=Path)
     parser.add_argument("audio", type=Path)
+    parser.add_argument("models", type=Path)
     args = parser.parse_args()
-    run(args.probe, args.audio)
+    run(args.probe, args.audio, args.models)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ from time import perf_counter
 from videosummary.cache import CacheDir
 from videosummary.config import get_api_key, get_chat_settings
 from videosummary.errors import SummarizeError, TranscribeError
+from videosummary.meeting_models import model_directory, required_model_files
 from videosummary.summarizer import ChatSummarizer, ContextLimitError, pack_text
 from videosummary.tokens import count_tokens
 from videosummary.transcriber import _get_duration
@@ -117,7 +118,7 @@ def _patents_probe() -> Path:
     return sibling if sibling.is_dir() else Path.cwd().parent / "patents" / "audio-probe"
 
 
-def _transcribe(audio: Path, probe: Path, notify: Callable[[str], None]) -> list[dict]:
+def _transcribe(audio: Path, probe: Path, models: Path, notify: Callable[[str], None]) -> list[dict]:
     python = Path(os.getenv("VIDEOSUMMARY_PATENTS_PYTHON", str(probe.parent / ".venv-vad/bin/python")))
     worker = Path(__file__).with_name("_meeting_worker.py")
     if not probe.is_dir() or not python.is_file():
@@ -128,7 +129,7 @@ def _transcribe(audio: Path, probe: Path, notify: Callable[[str], None]) -> list
     started = perf_counter()
     events = []
     with TemporaryFile() as errors:
-        with subprocess.Popen([str(python), "-u", str(worker), str(probe), str(audio)],
+        with subprocess.Popen([str(python), "-u", str(worker), str(probe), str(audio), str(models)],
                               stdout=subprocess.PIPE, stderr=errors, text=True, encoding="utf-8") as process:
             assert process.stdout is not None
             try:
@@ -166,20 +167,12 @@ def _transcribe(audio: Path, probe: Path, notify: Callable[[str], None]) -> list
     return events
 
 
-def _cache_key(audio: Path, probe: Path) -> str:
-    signature = ["patents-v1", str(probe)]
+def _cache_key(audio: Path, probe: Path, models: Path) -> str:
+    signature = ["patents-v2", str(probe), str(models)]
     components = [audio, Path(__file__).with_name("_meeting_worker.py")]
     components.extend(probe / name for name in ("campplus_diarization.py", "compare_vad.py",
                                                 "continuous_input.py", "sensevoice_refiner.py"))
-    if (probe / "models").is_dir():
-        model_paths = (
-            "speaker-parallel-probe/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
-            "sherpa-onnx-pyannote-segmentation-3-0/model.onnx",
-            "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/model.int8.onnx",
-            "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8/model.int8.onnx",
-        )
-        components.extend(probe / "models" / name for name in model_paths)
-        components.extend(sorted((probe / "models/sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30").glob("*.onnx")))
+    components.extend(required_model_files(models))
     for path in components:
         if path.is_file():
             stat = path.stat()
@@ -297,15 +290,16 @@ async def summarize_meeting(chat: ChatSummarizer, rows: list[Utterance],
 async def process_meeting(audio: Path, args: argparse.Namespace, title: str,
                           notify: Callable[[str], None]) -> dict:
     probe = _patents_probe()
+    models = model_directory()
     cache = None if args.no_cache else CacheDir(str(audio))
-    key = _cache_key(audio, probe)
+    key = _cache_key(audio, probe, models)
     event_file = f"meeting_transcript_{key}.json"
     saved = cache.read(event_file) if cache else None
     if saved is not None:
         notify("会议转写　使用缓存")
         events = json.loads(saved)
     else:
-        events = _transcribe(audio, probe, notify)
+        events = _transcribe(audio, probe, models, notify)
     rows, duration, warnings = _read_events(events)
     if saved is None:
         notify(f"会议转写　100% · 已处理录音 {_timestamp(duration, milliseconds=False)} · 共 {len(rows)} 段")

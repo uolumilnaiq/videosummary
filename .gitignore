@@ -28,6 +28,7 @@ cookies*.txt
 
 # Generated and personal media/results
 /output/
+/models/
 *.mp3
 *.mp4
 *.m4a
