@@ -7,13 +7,10 @@ import time
 from pathlib import Path
 from typing import Protocol
 
-try:
-    import mlx_whisper
-except ImportError:
-    mlx_whisper = None  # type: ignore
-
 from videosummary.errors import TranscribeError
 from videosummary.tokens import format_timestamp
+
+mlx_whisper = None
 
 _BASE_PROMPT = "以下是普通话讲解，使用简体中文。Claude, Anthropic, Cursor, AI, GPT, LangChain, RAG, embedding"
 _CHUNK_SEC = 10 * 60  # mlx-whisper 单次处理上限
@@ -35,8 +32,13 @@ class MlxWhisperTranscriber:
         self.t_transcribe: float = 0.0
 
     def transcribe(self, audio_path: str) -> str:
+        global mlx_whisper
         if mlx_whisper is None:
-            raise TranscribeError("mlx-whisper 未安装，仅支持 macOS Apple Silicon")
+            try:
+                import mlx_whisper as whisper
+            except (ImportError, RuntimeError) as exc:
+                raise TranscribeError(f"无法启动 mlx-whisper：{exc}") from exc
+            mlx_whisper = whisper
 
         audio_path = str(audio_path)
 

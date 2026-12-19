@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import tempfile
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
@@ -111,9 +112,8 @@ class CacheDir:
     def init_meta(self, url: str, model: str, lang: str) -> None:
         import yt_dlp as _yt
         try:
-            import mlx_whisper as _mlx
-            mlx_ver = getattr(_mlx, "__version__", "unknown")
-        except ImportError:
+            mlx_ver = version("mlx-whisper")
+        except PackageNotFoundError:
             mlx_ver = "not_installed"
         meta = self._read_meta()
         meta.update({

@@ -114,10 +114,46 @@ videosummary <URL> --cookies-from-browser chrome
 | `audio.mp3` | URL | 下载一次永久复用 |
 | `subtitle_<lang>.txt` | URL + 语言 | 有官方字幕时优先使用，跳过转录 |
 | `transcript_<hash>.txt` | URL + model + lang + vad | 参数不同分别缓存 |
-| `cleaned_<hash>.txt` | URL + model + lang + vad | AI 整理结果 |
-| `summary_<hash>.md` | URL + model + lang + vad | AI 总结结果 |
+| `cleaned_<hash>.txt` | 转写参数 + AI 服务配置 | AI 整理结果 |
+| `summary_<hash>.md` | 转写参数 + AI 服务配置 | AI 总结结果 |
 
 缓存位置：`~/.cache/videosummary/<url-hash>/`
+
+---
+
+## 会议模式
+
+适用于已有的本地中文会议录音或视频。需要 `patents` 的 `.venv-vad` 环境和本地模型。默认查找与本项目相邻的 `patents`。其他位置可设置 `VIDEOSUMMARY_PATENTS_ROOT`，解释器也可设置 `VIDEOSUMMARY_PATENTS_PYTHON`。
+
+```bash
+uv run videosummary ./meeting.m4a --meeting --no-clean
+uv run videosummary ./meeting.m4a --meeting --output ./output
+uv run videosummary ./meeting.m4a --meeting --redo-ai
+```
+
+会议模式使用 Silero VAD、Zipformer 首遍、CAM++、pyannote、SenseVoice 和 CT-Transformer。录后按样本数回填原录音时间，整场共用说话人编号。当前重叠标记使用 `patents` 的粗段检测。无转写文字的重叠段也会保留。说话人编号基于发言声音，实际参会名单可按录音核对。
+
+转写时显示已处理的录音时长、百分比和预计剩余时间。进度写入 stderr，`--stdout` 仍可以重定向为纯文稿。
+
+- `<标题>_meeting_transcript.md` 含发言编号、原录音时间、说话人及重叠标记。
+- `<标题>_meeting_segments.json` 保留各发言的 Zipformer 首遍和最终结果。
+- `<标题>_meeting.md` 包含参会人员、议程与关键信息、对应的核心内容和争议、决议与行动事项、会议总结。议程、决议及行动事项引用发言编号和原录音时间。缺少负责人或截止时间时标为「待确认」。
+
+开启纪要时，带说话人和重叠标记的转写会发送到配置的模型服务。长会议按发言边界分批提取，再根据预算多级归并，保留原始发言编号。最终纪要检查引用的编号是否存在。仅本地转写可使用 `--no-clean`，无需 API Key。应用缓存将会议与普通转写区分开。
+
+## 自定义 Chat Completions
+
+普通整理和会议纪要共用 OpenAI 兼容协议。URL 可以填 API 基础地址或完整的 `/chat/completions` 端点。基础地址应包含服务要求的版本路径，例如 `/v1`。
+
+```bash
+export VIDEOSUMMARY_LLM_URL=https://api.openai.com/v1
+export VIDEOSUMMARY_LLM_MODEL=your-chat-model
+export VIDEOSUMMARY_LLM_API_KEY=your-api-key
+export VIDEOSUMMARY_LLM_CONTEXT_TOKENS=1000000
+export VIDEOSUMMARY_LLM_OUTPUT_TOKENS=32768
+```
+
+默认上下文预算为输入和输出合计 1,000,000 tokens，其中最多 32,768 tokens 给输出，其余用于输入及请求格式开销。超出输入预算时缩小分批，输出被截断时报告实际请求的输出上限。请按实际模型调整。默认仍使用 DeepSeek 的 `deepseek-chat`，支持现有的 `DEEPSEEK_API_KEY` 或加密存储。自定义服务用 `VIDEOSUMMARY_LLM_API_KEY`，OpenAI 官方端点也支持 `OPENAI_API_KEY`。
 
 ---
 
@@ -232,11 +268,11 @@ videosummary <URL>
            │     │    └─ 超过 10min → ffmpeg 按时间分段 → mlx-whisper 串行转录
            │     └─ 时间戳重映射（chunk 内时间 → 原始视频时间）
            │
-           ├─ summarizer.py   AI 处理（DeepSeek API）
+           ├─ summarizer.py   AI 处理（Chat Completions）
            │     ├─ clean()   整理文字稿（去噪/断句/分段/中文翻译）
            │     └─ summarize()  生成总结
-           │           ├─ 短文本（<600k tokens）→ 单次调用
-           │           └─ 长文本 → Map-Reduce（并发 map + 递归 reduce）
+           │           ├─ 输入符合模型预算→ 单次调用
+           │           └─ 长文本 → 分批提取 + 多级归并
            │
            └─ cache.py        缓存管理（~/.cache/videosummary/<url-hash>/）
 ```
@@ -246,7 +282,7 @@ videosummary <URL>
 | 模块 | 职责 | 关键技术 |
 |------|------|---------|
 | `transcriber.py` | 语音转文字 | silero-vad + mlx-whisper + ffmpeg |
-| `summarizer.py` | AI 整理 + 总结 | DeepSeek API (deepseek-chat) + httpx + Map-Reduce |
+| `summarizer.py` | AI 整理 + 总结 | OpenAI 兼容 Chat Completions + httpx + 分批归并 |
 | `cache.py` | 缓存读写 | SHA256 签名 + 原子写入 |
 | `config.py` + `keystore.py` | API Key 管理 | Fernet 对称加密（cryptography 库） |
 | `subtitle.py` | 字幕解析 | SRT/VTT → 带时间戳文字稿 |
@@ -260,7 +296,7 @@ videosummary <URL>
 | `yt-dlp` | ≥2024.1.1 | 视频/音频下载、字幕提取、Cookie 支持 |
 | `mlx-whisper` | ≥0.3.0（macOS only） | Apple Silicon 本地语音识别 |
 | `silero-vad` | — | 语音活动检测，过滤静音段 |
-| `httpx` | ≥0.27.0 | 异步 HTTP 调用 DeepSeek API |
+| `httpx` | ≥0.27.0 | 异步 HTTP 调用 Chat Completions |
 | `tiktoken` | ≥0.7.0 | token 数量估算（Map-Reduce 分块依据） |
 | `cryptography` | ≥42.0.0 | Fernet 加密存储 API Key |
 | `tqdm` | ≥4.66.0 | 下载/VAD/转录进度条 |
@@ -287,38 +323,7 @@ _remap_timestamp(ts) → 在 offset_map 中找到所属区间 → orig_start + (
 
 ### AI 流水线
 
-```
-原始文字稿
-    │
-    ▼
-clean()   _CLEAN_PROMPT  去噪/断句/分段/中文翻译（信达雅）
-    │
-    ├─ token 计算：tiktoken cl100k_base 估算
-    │     注意：DeepSeek tokenizer 对中文的计数约为 cl100k 的 2 倍
-    │     因此分块阈值以 cl100k 为单位时需留出足够余量
-    │
-    ├─ tokens ≤ 60k  → 单次调用
-    └─ tokens > 60k  → split_by_tokens(max=60k, overlap=0, trim_to_sentence=False)
-            │  按 token 边界直切，不做句尾对齐（避免递归级联问题）
-            │  每块 cl100k 60k tokens ≈ DeepSeek 120k tokens
-            │  输出上限 131,072 tokens，留 ~11k 余量
-            └─ 顺序调用 API，结果拼接（"\n\n" 分隔）
-    │
-    ▼
-整理后文字稿
-    │
-    ▼
-summarize()
-    ├─ tokens < 600k → 单次 _SINGLE_PROMPT
-    └─ tokens ≥ 600k → Map-Reduce
-            ├─ split_by_tokens(200k, overlap=1000) → N 个 chunk
-            ├─ 并发（Semaphore=5）map 每个 chunk → _MAP_PROMPT
-            └─ reduce → _REDUCE_PROMPT（token 仍超 200k 则递归，最多 3 层）
-```
-
-**为什么 clean() 不用 trim_to_sentence？**
-
-`split_by_tokens` 默认会在每块末尾寻找句号/换行符对齐，确保切割位置在句尾。但这会导致每块末尾剩余少量内容（tail）：tail 的 token 数 < overlap 时，`start` 不前进，形成微小步长，产生数千个 1-token 的碎块（级联 bug）。clean() 的输入是带时间戳的短行文字稿，不依赖语义边界，因此关闭 trim_to_sentence，按 token 边界直切即可。
+通用模式先按模型的输入和输出预算整理文字稿，再生成总结。超出输入预算的长稿分批提取要点后逐级归并。当前使用 tiktoken 的 cl100k_base 估算输入长度，给不同服务的分词和请求头留余量。服务端报告超长时进一步缩小分批预算。
 
 ### API Key 存储
 

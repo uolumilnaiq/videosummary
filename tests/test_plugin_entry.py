@@ -31,7 +31,7 @@ async def test_structured_result_and_stages_with_cached_transcript(tmp_path, mon
     cache(tmp_path, monkeypatch)
     summarizer = type('Summarizer', (), dict(clean=AsyncMock(return_value='中文整理文章'),
                                             summarize=AsyncMock(return_value='## 核心摘要\n中文总结')))()
-    monkeypatch.setattr(app, 'DeepSeekSummarizer', lambda **kwargs: summarizer)
+    monkeypatch.setattr(app, 'ChatSummarizer', lambda **kwargs: summarizer)
     monkeypatch.setattr(app, 'get_api_key', lambda: 'test-key')
     stages = []
     result = await app.process_video(URL, args(tmp_path), progress=stages.append,
@@ -48,7 +48,7 @@ async def test_ai_partial_failure_is_exposed_in_structured_result(tmp_path, monk
     cache(tmp_path, monkeypatch)
     summarizer = type('Summarizer', (), dict(clean=AsyncMock(side_effect=SummarizeError('test clean failed')),
                                             summarize=AsyncMock(return_value='只有总结')))()
-    monkeypatch.setattr(app, 'DeepSeekSummarizer', lambda **kwargs: summarizer)
+    monkeypatch.setattr(app, 'ChatSummarizer', lambda **kwargs: summarizer)
     monkeypatch.setattr(app, 'get_api_key', lambda: 'test-key')
     result = await app.process_video(URL, args(tmp_path), progress=lambda stage: None)
     assert not result['cleaned'] and result['summary']
@@ -155,7 +155,7 @@ async def test_first_part_is_the_only_video_extracted_and_downloaded(tmp_path, m
     monkeypatch.setattr(app, 'get_api_key', lambda: 'test-key')
     summarizer = type('Summarizer', (), dict(clean=AsyncMock(return_value='中文整理'),
                                             summarize=AsyncMock(return_value='中文总结')))()
-    monkeypatch.setattr(app, 'DeepSeekSummarizer', lambda **kwargs: summarizer)
+    monkeypatch.setattr(app, 'ChatSummarizer', lambda **kwargs: summarizer)
     result = await app.process_first_video(URL, args(tmp_path), validate_url=lambda url: url,
                                           before_transcribe=lambda model: pytest.fail('subtitles must not require model'))
     assert result['cleaned'] and result['summary']

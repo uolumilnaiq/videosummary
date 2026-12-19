@@ -11,10 +11,10 @@ from pathlib import Path
 import yt_dlp
 from tqdm import tqdm
 from videosummary.cache import CacheDir, cache_source as _cache_source
-from videosummary.config import get_api_key
-from videosummary.errors import FetchError, SummarizeError
+from videosummary.config import ai_cache_model, get_api_key, get_chat_settings
+from videosummary.errors import FetchError, SummarizeError, TranscribeError
 from videosummary.subtitle import parse_subtitle_to_transcript, passes_quality_probe
-from videosummary.summarizer import DeepSeekSummarizer
+from videosummary.summarizer import ChatSummarizer
 from videosummary.transcriber import MlxWhisperTranscriber
 
 
@@ -250,9 +250,11 @@ async def _process_local(audio_path: Path, args: argparse.Namespace) -> None:
     summary = None
 
     if not args.no_clean:
-        summarizer = DeepSeekSummarizer(api_key=get_api_key())
-        if cache.has_cleaned(_model, _lang, _vad) and not skip_ai_cache:
-            cleaned = cache.read_cleaned(_model, _lang, _vad)
+        settings = get_chat_settings()
+        summarizer = ChatSummarizer(api_key=get_api_key(), settings=settings)
+        ai_model = ai_cache_model(_model, settings)
+        if cache.has_cleaned(ai_model, _lang, _vad) and not skip_ai_cache:
+            cleaned = cache.read_cleaned(ai_model, _lang, _vad)
             print("[缓存] 整理稿命中")
         else:
             try:
@@ -260,14 +262,14 @@ async def _process_local(audio_path: Path, args: argparse.Namespace) -> None:
                 t0 = time.time()
                 cleaned = await summarizer.clean(transcript)
                 t_clean = time.time() - t0
-                cache.write_cleaned(cleaned, _model, _lang, _vad)
+                cache.write_cleaned(cleaned, ai_model, _lang, _vad)
             except SummarizeError as e:
                 print(f"[警告] 整理失败：{e}", file=sys.stderr)
 
         if not args.no_summary:
             source = cleaned or transcript
-            if cache.has_summary(_model, _lang, _vad) and not skip_ai_cache:
-                summary = cache.read_summary(_model, _lang, _vad)
+            if cache.has_summary(ai_model, _lang, _vad) and not skip_ai_cache:
+                summary = cache.read_summary(ai_model, _lang, _vad)
                 print("[缓存] 总结命中")
             else:
                 try:
@@ -275,7 +277,7 @@ async def _process_local(audio_path: Path, args: argparse.Namespace) -> None:
                     t0 = time.time()
                     summary = await summarizer.summarize(source)
                     t_summary = time.time() - t0
-                    cache.write_summary(summary, _model, _lang, _vad)
+                    cache.write_summary(summary, ai_model, _lang, _vad)
                 except SummarizeError as e:
                     print(f"[警告] 总结失败：{e}", file=sys.stderr)
 
@@ -304,6 +306,18 @@ async def _process_local(audio_path: Path, args: argparse.Namespace) -> None:
 async def process_video(url: str, args: argparse.Namespace, progress=None, before_transcribe=None) -> dict | None:
     notify = progress or (lambda stage: None)
     warnings: list[str] = []
+    if getattr(args, "meeting", False):
+        from videosummary.meeting import process_meeting
+
+        if url.startswith(("http://", "https://")):
+            raise TranscribeError("会议模式需要本地录音或视频文件。")
+        audio = Path(url).expanduser().resolve()
+        if not audio.is_file():
+            raise TranscribeError(f"录音文件不存在：{audio}")
+        if args.no_vad or args.lang not in (None, "zh"):
+            raise TranscribeError("会议模式使用 patents 中文识别链路并要求启用 VAD。")
+        return await process_meeting(audio, args, sanitize_filename(audio.stem), notify)
+
     # ── 本地文件模式 ──────────────────────────────────────────────────────────
     local_path = Path(url).expanduser() if not url.startswith(("http://", "https://")) else None
     if local_path and local_path.exists():
@@ -446,11 +460,13 @@ async def process_video(url: str, args: argparse.Namespace, progress=None, befor
     summary = None
 
     if not args.no_clean:
-        summarizer = DeepSeekSummarizer(api_key=get_api_key())
+        settings = get_chat_settings()
+        summarizer = ChatSummarizer(api_key=get_api_key(), settings=settings)
+        ai_model = ai_cache_model(args.model, settings)
 
         # ── 整理步骤 ──────────────────────────────────────────────────────────
-        if cache.has_cleaned(args.model, args.lang, vad_enabled) and not skip_ai_cache:
-            cleaned = cache.read_cleaned(args.model, args.lang, vad_enabled)
+        if cache.has_cleaned(ai_model, args.lang, vad_enabled) and not skip_ai_cache:
+            cleaned = cache.read_cleaned(ai_model, args.lang, vad_enabled)
             print("[缓存] 整理稿命中")
         else:
             try:
@@ -459,7 +475,7 @@ async def process_video(url: str, args: argparse.Namespace, progress=None, befor
                 t0 = time.time()
                 cleaned = await summarizer.clean(transcript)
                 t_clean = time.time() - t0
-                cache.write_cleaned(cleaned, args.model, args.lang, vad_enabled)
+                cache.write_cleaned(cleaned, ai_model, args.lang, vad_enabled)
             except SummarizeError as e:
                 warnings.append(f'AI整理失败：{e}')
                 print(f"[警告] 整理失败：{e}，跳过整理步骤。", file=sys.stderr)
@@ -467,8 +483,8 @@ async def process_video(url: str, args: argparse.Namespace, progress=None, befor
         # ── 总结步骤 ──────────────────────────────────────────────────────────
         if not args.no_summary:
             source = cleaned or transcript
-            if cache.has_summary(args.model, args.lang, vad_enabled) and not skip_ai_cache:
-                summary = cache.read_summary(args.model, args.lang, vad_enabled)
+            if cache.has_summary(ai_model, args.lang, vad_enabled) and not skip_ai_cache:
+                summary = cache.read_summary(ai_model, args.lang, vad_enabled)
                 print("[缓存] 总结命中")
             else:
                 try:
@@ -477,7 +493,7 @@ async def process_video(url: str, args: argparse.Namespace, progress=None, befor
                     t0 = time.time()
                     summary = await summarizer.summarize(source)
                     t_summary = time.time() - t0
-                    cache.write_summary(summary, args.model, args.lang, vad_enabled)
+                    cache.write_summary(summary, ai_model, args.lang, vad_enabled)
                 except SummarizeError as e:
                     warnings.append(f'AI总结失败：{e}')
                     print(f"[警告] 总结失败：{e}，仅输出文字稿。", file=sys.stderr)
@@ -520,8 +536,9 @@ async def process_first_video(url: str, args: argparse.Namespace, *, validate_ur
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="videosummary", description="YouTube/Bilibili 视频转文字稿 + DeepSeek AI 总结")
+    parser = argparse.ArgumentParser(prog="videosummary", description="视频或录音转文字稿与 AI 整理")
     parser.add_argument("url")
+    parser.add_argument("--meeting", action="store_true", help="用 patents 中文链路转写本地会议并生成纪要")
     parser.add_argument("--stdout", action="store_true")
     parser.add_argument("--output", default="./output", metavar="DIR")
     parser.add_argument("--no-clean", action="store_true",
@@ -548,6 +565,21 @@ def _build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
+
+    if args.meeting and not args.clear_cache:
+        try:
+            result = asyncio.run(process_video(
+                args.url, args, progress=lambda stage: print(stage, file=sys.stderr, flush=True),
+            ))
+        except (TranscribeError, SummarizeError) as exc:
+            parser.exit(1, f"[错误] {exc}\n")
+        if result:
+            for warning in result["warnings"]:
+                print(f"[警告] {warning}", file=sys.stderr)
+            for path in (result["transcript_path"], result["ai_path"]):
+                if path:
+                    print(f"✓ {path}")
+        return
 
     # 根据 URL 自动推断默认语言
     if args.lang is None:

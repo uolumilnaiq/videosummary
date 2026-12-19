@@ -2,18 +2,14 @@ from __future__ import annotations
 import asyncio
 import re
 import httpx
+from videosummary.config import DEFAULT_LLM_URL, ChatSettings, get_chat_settings
 from videosummary.errors import SummarizeError
 from videosummary.tokens import count_tokens, split_by_tokens
 
-_DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
-_MODEL = "deepseek-chat"  # deepseek-v4-flash: 1M context, 384K output
-_THRESHOLD = 600_000      # summarize 分块阈值
-_REDUCE_THRESHOLD = 200_000
-_CHUNK_SIZE = 200_000
-_CLEAN_CHUNK_SIZE = 60_000   # DeepSeek tokenizer 约为 cl100k 的 2x，60k cl100k ≈ 120k DS tokens，输出留余量
-_OVERLAP = 1_000
 _MAX_CONCURRENCY = 5
 _MAX_RETRIES = 3
+_RESPONSE_PREVIEW_CHARS = 4000
+_CHAT_OVERHEAD_TOKENS = 64
 _MAX_REDUCE_DEPTH = 3
 
 _CLEAN_PROMPT = """你是专业的视频内容编辑。以下是由 Whisper 自动识别的视频文字稿，包含时间戳标记和可能的识别错误。
@@ -64,7 +60,7 @@ _REDUCE_PROMPT = """以下是一个视频按时间顺序的分段要点。请整
 分段要点：
 {summaries}"""
 
-_TS_PATTERN = re.compile(r"\[(\d{2}:\d{2})\]")
+_TS_PATTERN = re.compile(r"\[(\d{2,}:\d{2})\]")
 
 
 def _validate_timestamps(summary: str, transcript: str) -> str:
@@ -87,78 +83,176 @@ class _TokenBucket:
         self._delay = max(0.0, self._delay - 0.5)
 
 
-class DeepSeekSummarizer:
-    def __init__(self, api_key: str):
+class ContextLimitError(SummarizeError):
+    """A request cannot fit within the context window."""
+
+
+class OutputLimitError(SummarizeError):
+    """The endpoint truncated the generated output."""
+
+
+def pack_text(parts: list[str], budget: int) -> list[str]:
+    """Group contiguous input while keeping each section intact."""
+    groups: list[str] = []
+    pending: list[str] = []
+    used = 0
+    for part in parts:
+        size = count_tokens(part) + 2
+        if size > budget:
+            raise ContextLimitError("单条记录超过当前上下文预算。")
+        if pending and used + size > budget:
+            groups.append("\n\n".join(pending))
+            pending = []
+            used = 0
+        pending.append(part)
+        used += size
+    if pending:
+        groups.append("\n\n".join(pending))
+    return groups
+
+
+class ChatSummarizer:
+    def __init__(self, api_key: str, settings: ChatSettings | None = None):
         self._api_key = api_key
+        self.settings = settings or get_chat_settings()
         self._bucket = _TokenBucket()
         self._sem = asyncio.Semaphore(_MAX_CONCURRENCY)
+        self.input_budget = self.settings.context_tokens - self.settings.output_tokens - _CHAT_OVERHEAD_TOKENS
+        self._output_field = "max_tokens" if self.settings.url == DEFAULT_LLM_URL else "max_completion_tokens"
 
     async def clean(self, transcript: str) -> str:
-        # 按 _CLEAN_CHUNK_SIZE 分块，确保每块输出不超过 max_tokens
-        if count_tokens(transcript) <= _CLEAN_CHUNK_SIZE:
-            return await self._call_api(_CLEAN_PROMPT.format(transcript=transcript))
-        chunks = split_by_tokens(transcript, _CLEAN_CHUNK_SIZE, 0, trim_to_sentence=False)
-        n = len(chunks)
+        budget = min(self.input_budget - count_tokens(_CLEAN_PROMPT), self.settings.output_tokens // 2)
+        return await self._clean_chunks(transcript, budget)
+
+    async def _clean_chunks(self, text: str, budget: int) -> str:
         results = []
-        for i, chunk in enumerate(chunks, 1):
-            print(f"[整理] 分块 {i}/{n}…")
-            results.append(await self._call_api(_CLEAN_PROMPT.format(transcript=chunk)))
+        for part in split_by_tokens(text, budget):
+            try:
+                results.append(await self._call_api(_CLEAN_PROMPT.format(transcript=part)))
+            except (ContextLimitError, OutputLimitError):
+                if budget <= 128:
+                    raise
+                results.append(await self._clean_chunks(part, budget // 2))
         return "\n\n".join(results)
 
     async def summarize(self, transcript: str) -> str:
-        if count_tokens(transcript) < _THRESHOLD:
-            raw = await self._call_api(_SINGLE_PROMPT.format(transcript=transcript))
-        else:
-            raw = await self._map_reduce(transcript)
-        return _validate_timestamps(raw, transcript)
+        if count_tokens(transcript) + count_tokens(_SINGLE_PROMPT) <= self.input_budget:
+            try:
+                raw = await self._call_api(_SINGLE_PROMPT.format(transcript=transcript))
+                return _validate_timestamps(raw, transcript)
+            except ContextLimitError:
+                pass
+        budget = self.input_budget - count_tokens(_MAP_PROMPT) - 48
+        while budget >= 256:
+            try:
+                return _validate_timestamps(await self._map_reduce(transcript, budget), transcript)
+            except ContextLimitError:
+                budget //= 2
+        raise SummarizeError("模型上下文或输出空间不足，请检查模型预算配置。")
 
-    async def _map_reduce(self, transcript: str, _depth: int = 0) -> str:
-        chunks = split_by_tokens(transcript, _CHUNK_SIZE, _OVERLAP)
-        n = len(chunks)
+    async def _map_reduce(self, transcript: str, budget: int) -> str:
+        chunks = split_by_tokens(transcript, budget, min(256, budget // 8))
+        notes = []
+        for i, chunk in enumerate(chunks, 1):
+            lines = chunk.splitlines()
+            prompt = _MAP_PROMPT.format(i=i, n=len(chunks), start=lines[0][:7], end=lines[-1][:7], chunk=chunk)
+            notes.append(await self._call_api(prompt))
+        merge = "合并以下连续分段要点、去重并压缩，保留原事实与时间戳。\n{notes}"
+        return await self.combine_notes(notes, merge, _REDUCE_PROMPT.replace("{summaries}", "{notes}"), budget)
 
-        async def map_chunk(i: int, chunk: str) -> str:
-            lines = chunk.split("\n")
-            start = lines[0][:7] if lines else "?"
-            end = lines[-1][:7] if lines else "?"
-            return await self._call_api(_MAP_PROMPT.format(i=i+1, n=n, start=start, end=end, chunk=chunk))
+    async def combine_notes(self, notes: list[str], merge_prompt: str, final_prompt: str, budget: int,
+                            *, merge_output_tokens: int | None = None) -> str:
+        while True:
+            text = "\n\n".join(notes)
+            if count_tokens(text) <= budget:
+                return await self._call_api(final_prompt.replace("{notes}", text))
+            groups = pack_text(notes, budget)
+            combined = [await self.complete(merge_prompt.replace("{notes}", group), merge_output_tokens)
+                        for group in groups]
+            if count_tokens("\n\n".join(combined)) >= count_tokens(text):
+                raise SummarizeError("模型无法继续压缩分段整理结果，未生成完整总结。")
+            notes = combined
 
-        sub_summaries = await asyncio.gather(*[map_chunk(i, c) for i, c in enumerate(chunks)])
-        joined = "\n\n".join(sub_summaries)
+    async def complete(self, prompt: str, output_tokens: int | None = None) -> str:
+        if output_tokens is None:
+            return await self._call_api(prompt)
+        return await self._call_api(prompt, output_tokens=output_tokens)
 
-        if count_tokens(joined) >= _REDUCE_THRESHOLD and _depth < _MAX_REDUCE_DEPTH:
-            return await self._map_reduce(joined, _depth=_depth + 1)
+    def _response_details(self, response: httpx.Response) -> str:
+        content_type = response.headers.get("Content-Type", "未提供")
+        body = response.text.strip()
+        if self._api_key:
+            body = body.replace(self._api_key, "[已隐藏 API Key]")
+        preview = body[:_RESPONSE_PREVIEW_CHARS] or "（空响应体）"
+        preview = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", lambda ch: repr(ch[0])[1:-1], preview)
+        if len(body) > _RESPONSE_PREVIEW_CHARS:
+            preview += "\n…（响应体过长，已截断）"
+        return f"HTTP {response.status_code} · Content-Type {content_type}\n返回内容\n{preview}"
 
-        return await self._call_api(_REDUCE_PROMPT.format(summaries=joined))
-
-    async def _call_api(self, prompt: str) -> str:
-        async with self._sem:
+    async def _call_api(self, prompt: str, *, output_tokens: int | None = None) -> str:
+        headers = {"Authorization": f"Bearer {self._api_key}"}
+        body = {"model": self.settings.model, "messages": [{"role": "user", "content": prompt}]}
+        limit = self.settings.output_tokens if output_tokens is None else output_tokens
+        input_tokens = count_tokens(prompt) + _CHAT_OVERHEAD_TOKENS
+        if input_tokens + limit > self.settings.context_tokens:
+            raise ContextLimitError(
+                f"估算输入 {input_tokens:,} 与输出预算 {limit:,} 冲突，总和超过 "
+                f"{self.settings.context_tokens:,} tokens"
+            )
+        async with self._sem, httpx.AsyncClient(timeout=120) as client:
             await self._bucket.acquire()
             for attempt in range(_MAX_RETRIES):
                 try:
-                    async with httpx.AsyncClient(timeout=120) as client:
-                        resp = await client.post(
-                            _DEEPSEEK_URL,
-                            headers={"Authorization": f"Bearer {self._api_key}"},
-                            json={"model": _MODEL, "messages": [{"role": "user", "content": prompt}], "max_tokens": 131072},
-                        )
-                    if resp.status_code == 429:
+                    field = self._output_field
+                    response = await client.post(
+                        self.settings.url, headers=headers, json={**body, field: limit},
+                    )
+                    if response.status_code in {400, 422} and field in response.text.lower():
+                        detail = response.text.lower()
+                        if any(word in detail for word in ("unsupported", "unknown", "not supported", "extra_forbidden")):
+                            self._output_field = "max_tokens" if field == "max_completion_tokens" else "max_completion_tokens"
+                            response = await client.post(
+                                self.settings.url, headers=headers,
+                                json={**body, self._output_field: limit},
+                            )
+                    if response.status_code in {400, 413, 422}:
+                        detail = response.text.lower()
+                        if response.status_code == 413 or any(
+                            term in detail for term in (
+                                "context_length_exceeded", "maximum context length", "context window",
+                                "context length", "prompt is too long", "too many tokens",
+                            )
+                        ):
+                            raise ContextLimitError("服务端拒绝了当前上下文长度。")
+                    if response.status_code == 429:
                         self._bucket.slow_down()
-                        await asyncio.sleep(2 ** attempt)
-                        continue
-                    resp.raise_for_status()
+                    response.raise_for_status()
+                    try:
+                        payload = response.json()
+                        choice = payload["choices"][0]
+                        if choice.get("finish_reason") == "length":
+                            usage = payload.get("usage")
+                            used = usage.get("completion_tokens") if isinstance(usage, dict) else None
+                            detail = f"，服务端报告已用 {used:,} tokens" if isinstance(used, int) else ""
+                            raise OutputLimitError(
+                                f"模型输出被截断（finish_reason=length，请求输出预算 {limit:,} tokens{detail}）"
+                            )
+                        content = choice["message"]["content"]
+                    except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+                        raise SummarizeError(
+                            f"服务端未返回有效的 Chat Completions 响应（{type(exc).__name__}）\n"
+                            f"{self._response_details(response)}"
+                        ) from exc
+                    if not isinstance(content, str) or not content.strip():
+                        raise SummarizeError(f"Chat Completions 返回了空文本\n{self._response_details(response)}")
                     self._bucket.reset()
-                    choice = resp.json()["choices"][0]
-                    if choice.get("finish_reason") == "length":
-                        raise SummarizeError("输出被截断（finish_reason=length），请减小分块大小")
-                    return choice["message"]["content"]
-                except httpx.HTTPStatusError as e:
+                    return content
+                except httpx.HTTPStatusError as exc:
+                    status = exc.response.status_code
+                    if status < 500 and status != 429 or attempt == _MAX_RETRIES - 1:
+                        raise SummarizeError(f"Chat Completions 请求失败\n{self._response_details(exc.response)}") from exc
+                except httpx.RequestError as exc:
                     if attempt == _MAX_RETRIES - 1:
-                        raise SummarizeError(f"DeepSeek API 错误：{e}") from e
-                    await asyncio.sleep(2 ** attempt)
-                except SummarizeError:
-                    raise
-                except Exception as e:
-                    if attempt == _MAX_RETRIES - 1:
-                        raise SummarizeError(f"请求失败：{e}") from e
-                    await asyncio.sleep(2 ** attempt)
-            raise SummarizeError("DeepSeek API 重试耗尽")
+                        raise SummarizeError(f"Chat Completions 连接失败（{type(exc).__name__}）。") from exc
+                await asyncio.sleep(2 ** attempt)
+        raise SummarizeError("Chat Completions 重试耗尽。")

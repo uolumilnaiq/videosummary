@@ -4,7 +4,7 @@ _enc = tiktoken.get_encoding("cl100k_base")
 
 
 def count_tokens(text: str) -> int:
-    return len(_enc.encode(text))
+    return len(_enc.encode_ordinary(text))
 
 
 def format_timestamp(seconds: float) -> str:
@@ -15,7 +15,7 @@ def format_timestamp(seconds: float) -> str:
 
 def split_by_tokens(text: str, max_tokens: int = 15_000, overlap: int = 500,
                     trim_to_sentence: bool = True) -> list[str]:
-    tokens = _enc.encode(text)
+    tokens = _enc.encode_ordinary(text)
     if len(tokens) <= max_tokens:
         return [text]
 
@@ -40,7 +40,7 @@ def split_by_tokens(text: str, max_tokens: int = 15_000, overlap: int = 500,
                 break
 
         chunks.append(chunk_text)
-        consumed = len(_enc.encode(chunk_text))
+        consumed = len(_enc.encode_ordinary(chunk_text))
         if consumed <= overlap:
             start = end
         else:
